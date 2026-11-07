@@ -33,6 +33,22 @@ const app = express();
 // frontend catalog requires no server-side edit at all. The GameAccess
 // collection is the source of truth for which games have been added.
 const GAME_KEY_RE = /^[a-zA-Z0-9_]+$/;
+
+// The two shelves a class can hold games on. 'main' is the regular game list on
+// the homepage; 'secondary' is the separate "previous games" list. Anything
+// else is rejected rather than coerced, so a typo can never silently bury a
+// game on the wrong list. Kept at module scope so it is declared before the
+// routes that reference it (the game-access block is far below).
+const GAME_LISTS = ['main', 'secondary'];
+
+// Normalises a client-supplied list name. Absent/empty means 'main', which is
+// what every pre-existing caller and every legacy row implies.
+function parseGameList(value) {
+  if (value === undefined || value === null || value === '') return 'main';
+  const normalized = value.toString().trim().toLowerCase();
+  return GAME_LISTS.includes(normalized) ? normalized : null;
+}
+
 const PORT = process.env.PORT || 4000;
 const LEGACY_CLASS_ID = 'k12026-pny';
 
@@ -1813,6 +1829,10 @@ async function getGameAccessRows(classId) {
       gameKey: doc.gameKey,
       unlocked: Boolean(doc.unlocked),
       shiny: Boolean(doc.shiny),
+      // Legacy rows predate the two-list split and carry no `list`; reading a
+      // missing value as 'main' keeps every existing class exactly as it was
+      // without a migration or a write.
+      list: doc.list === 'secondary' ? 'secondary' : 'main',
       order: Number.isInteger(doc.order) ? doc.order : 0,
       // Only a still-pending schedule is meaningful to the client; an
       // already-unlocked row is reported with unlockAt:null so the countdown
@@ -1941,7 +1961,9 @@ app.get('/api/game-access', async (req, res) => {
   }
 });
 
-// Admin OR own-class teacher: saves the complete game order for a classId.
+// Admin OR own-class teacher: saves the complete game order for one list of a
+// classId. The optional `list` (default 'main') scopes the operation to that
+// shelf, so reordering the previous-games list can never disturb the main one.
 // Must stay above /api/game-access/:gameKey.
 app.put('/api/game-access/order', async (req, res) => {
   try {
@@ -1953,9 +1975,15 @@ app.put('/api/game-access/order', async (req, res) => {
     const actor = await requireClassAccess(req, res, classId);
     if (!actor) return;
 
+    const list = parseGameList(req.body.list);
+    if (!list) {
+      return res.status(400).json({ error: `list must be one of: ${GAME_LISTS.join(', ')}` });
+    }
+
     const addedKeys = await GameAccess.distinct('gameKey', {
       classId,
       added: true,
+      list,
     });
 
     const validList =
@@ -1966,7 +1994,8 @@ app.put('/api/game-access/order', async (req, res) => {
 
     if (!validList) {
       return res.status(400).json({
-        error: 'gameKeys must contain every game currently added to this class exactly once',
+        error:
+          'gameKeys must contain every game currently added to this list exactly once',
       });
     }
 
@@ -1975,7 +2004,7 @@ app.put('/api/game-access/order', async (req, res) => {
     await GameAccess.bulkWrite(
       gameKeys.map((gameKey, order) => ({
         updateOne: {
-          filter: { classId, gameKey, added: true },
+          filter: { classId, gameKey, added: true, list },
           update: {
             $set: {
               order,
@@ -1999,7 +2028,8 @@ app.put('/api/game-access/order', async (req, res) => {
 });
 
 // Admin OR own-class teacher: adds a game from the shop for a class. Re-adding
-// a removed game places it at the end and starts it locked.
+// a removed game places it at the end and starts it locked. The optional `list`
+// in the body chooses which shelf it lands on (default 'main').
 app.post('/api/game-access/:gameKey', async (req, res) => {
   try {
     const { gameKey } = req.params;
@@ -2014,9 +2044,17 @@ app.post('/api/game-access/:gameKey', async (req, res) => {
       return res.status(400).json({ error: `Invalid gameKey: "${gameKey}"` });
     }
 
+    const list = parseGameList(req.body.list);
+    if (!list) {
+      return res.status(400).json({ error: `list must be one of: ${GAME_LISTS.join(', ')}` });
+    }
+
+    // Order is per-list, so a new secondary game does not push the main list's
+    // numbering around (and vice versa).
     const lastAddedGame = await GameAccess.findOne({
       classId,
       added: true,
+      list,
     })
       .sort({ order: -1 })
       .select('order')
@@ -2033,6 +2071,7 @@ app.post('/api/game-access/:gameKey', async (req, res) => {
           added: true,
           unlocked: false,
           shiny: false,
+          list,
           order,
           // A re-added game starts clean, so any schedule left over from its
           // previous life in the class is discarded.
@@ -2140,6 +2179,61 @@ app.put('/api/game-access/:gameKey/shiny', async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Could not update shiny game setting' });
+  }
+});
+
+// Admin OR own-class teacher: moves an already-added game between the main and
+// previous-games lists. Separate from the add/remove endpoints because moving a
+// game is neither: it keeps its lock/featured state and its schedule, and only
+// changes which shelf it appears on.
+//
+// The order is re-assigned per list (appended to the destination, the source
+// list is left with a gap that is harmless because order is only ever compared
+// within a list). Writes through immediately rather than waiting for a
+// reorder save, so the panel never shows a game on the old shelf.
+//
+// Must stay above /api/game-access/:gameKey (route order).
+app.put('/api/game-access/:gameKey/list', async (req, res) => {
+  try {
+    const { gameKey } = req.params;
+    const classId = (req.body.classId || '').toString().trim();
+    if (!classId) {
+      return res.status(400).json({ error: 'A valid classId is required' });
+    }
+    const actor = await requireClassAccess(req, res, classId);
+    if (!actor) return;
+
+    if (!GAME_KEY_RE.test(gameKey)) {
+      return res.status(400).json({ error: `Invalid gameKey: "${gameKey}"` });
+    }
+
+    const list = parseGameList(req.body.list);
+    if (!list) {
+      return res.status(400).json({ error: `list must be one of: ${GAME_LISTS.join(', ')}` });
+    }
+
+    const lastOnTarget = await GameAccess.findOne({ classId, added: true, list })
+      .sort({ order: -1 })
+      .select('order')
+      .lean();
+
+    const order = Number.isFinite(lastOnTarget?.order) ? lastOnTarget.order + 1 : 0;
+
+    const doc = await GameAccess.findOneAndUpdate(
+      { classId, gameKey, added: true },
+      { $set: { list, order, updatedBy: actor.name, updatedAt: new Date() } },
+      { new: true }
+    );
+
+    if (!doc) return res.status(404).json({ error: 'Add this game to the class first' });
+
+    // A list move can change which games are visible/pending, so the unlock
+    // skip-guard must not keep a stale answer for this class.
+    invalidateUnlockCache(classId);
+    res.json({ ok: true, rows: await getGameAccessRows(classId) });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Could not move this game to another list' });
   }
 });
 

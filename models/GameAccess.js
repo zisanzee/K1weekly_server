@@ -18,6 +18,17 @@ const gameAccessSchema = new mongoose.Schema({
   // correctly after the server has slept through the exact minute.
   unlockAt: { type: Date, default: null },
 
+  // Which shelf this game sits on for the class: the main game list, or the
+  // separate "previous games" list. A row is on exactly one list, so this is a
+  // single value rather than two booleans that could disagree.
+  //
+  // Rows written before this field existed have no `list` at all; every read
+  // path treats a missing value as 'main' (see getGameAccessRows in server.js),
+  // so no boot migration is needed and nothing is rewritten on deploy.
+  // Deliberately NOT named `type` — a nested key called `type` trips mongoose
+  // interpretation in this schema family.
+  list: { type: String, enum: ['main', 'secondary'], default: 'main' },
+
   // Zero-based order in the admin panel and homepage.
   order: { type: Number, default: 0 },
 
