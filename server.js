@@ -1515,6 +1515,98 @@ app.post('/api/classes/:classId/students/:studentId/unmerge', async (req, res) =
 const STUDENT_KEY_ROSTERED = 's_';
 const STUDENT_KEY_NAME = 'n_';
 
+// Expands one identity name into the FULL merge group it belongs to.
+//
+// WHY THIS IS NEEDED
+// ---------------------------------------------------------------------------
+// A merge can be recorded in two different ways, and the detail page has to
+// honour both:
+//
+//   • PlayerMerge — the authoritative, name-based record. `primaryName` plus the
+//     `members` folded into it. Sessions are retagged to the primary by
+//     applyNameMerge(), so this is usually enough.
+//   • Student.mergedInto — a roster row folded into another roster row, with its
+//     play sessions retagged to the PRIMARY's studentId.
+//
+// The detail page used to match only `{ studentId } OR { playerName: primary }`.
+// That silently dropped any session still carrying a member's own studentId or a
+// pre-merge name variant that had not been retagged, so the page showed a
+// FRAGMENT of the child's history while the stats panel (which runs
+// autoDetectMerges first) showed the combined row. That is the discrepancy a
+// teacher sees as "the numbers are wrong".
+//
+// Walks the merge graph transitively: a member can itself be the primary of an
+// older merge, and the unmerge endpoint only allows undoing the most recent
+// link, so chains do exist. `seen` bounds the walk so a malformed cycle cannot
+// hang the request.
+//
+// Returns { names:Set<string>, studentIds:Set<string> }.
+async function expandMergeGroup(classId, name, studentId = null) {
+  const names = new Set();
+  const studentIds = new Set();
+  const pending = [];
+  const seen = new Set();
+
+  const seed = (name || '').toString().trim();
+  if (seed) pending.push(seed);
+  if (studentId) studentIds.add(studentId);
+
+  // One read of the active merge set is cheaper and simpler than a query per
+  // hop, and a class has at most a handful of merges.
+  const merges = await PlayerMerge.find({ classId, active: true }).lean();
+
+  // member name -> primary name, and primary name -> its members.
+  const memberToPrimary = new Map();
+  const primaryToMembers = new Map();
+  for (const merge of merges) {
+    const primary = (merge.primaryName || '').toString().trim();
+    if (!primary) continue;
+    if (!primaryToMembers.has(primary)) primaryToMembers.set(primary, new Set());
+    for (const member of merge.members || []) {
+      const m = (member || '').toString().trim();
+      if (!m || m === primary) continue;
+      memberToPrimary.set(m, primary);
+      primaryToMembers.get(primary).add(m);
+    }
+  }
+
+  while (pending.length) {
+    const current = pending.pop();
+    if (!current || seen.has(current)) continue;
+    seen.add(current);
+    names.add(current);
+
+    // Walk DOWN into members and UP into the primary, so being addressed by
+    // either a folded-away name or the primary yields the same whole group.
+    for (const member of primaryToMembers.get(current) || []) pending.push(member);
+    const up = memberToPrimary.get(current);
+    if (up) pending.push(up);
+  }
+
+  // Resolve every name in the group to its roster row(s), so a session that was
+  // tagged with a member's studentId is still counted even if its playerName was
+  // never retagged.
+  if (names.size > 0) {
+    const roster = await Student.find({
+      classId,
+      $or: [
+        { nickname: { $in: [...names] } },
+        { fullName: { $in: [...names] } },
+      ],
+    })
+      .select('studentId nickname fullName -_id')
+      .lean();
+
+    for (const student of roster) {
+      if (student.studentId) studentIds.add(student.studentId);
+      const n = (student.nickname || student.fullName || '').toString().trim();
+      if (n) names.add(n);
+    }
+  }
+
+  return { names, studentIds };
+}
+
 // Turns a :studentKey into the exact set of PlaySession filters that represent
 // ONE child, or returns an error for the caller to send.
 //
@@ -1551,14 +1643,25 @@ async function resolveStudentIdentity(classId, rawKey) {
       }
     }
 
-    // Sessions are matched by studentId (authoritative) OR by the resolved name
-    // (covers plays logged before the roster row existed, and any name-merge
-    // retags). $or with two indexed-ish branches still bounds to one class.
+    // Collect the WHOLE merge group, not just this row's own id. A merge retags
+    // sessions to the primary, but rows written before the merge (or tagged with
+    // a member's own studentId) still carry a member name/id — matching only
+    // `studentId` + `primaryName` dropped those, which is what made this page
+    // disagree with the class-wide panel.
+    const group = await expandMergeGroup(classId, primaryName, studentId);
+    // Make sure this child's own identity is present even if no merge exists.
+    group.names.add(name);
+    if (primaryName) group.names.add(primaryName);
+    group.studentIds.add(studentId);
+
     return {
+      // Every name and every studentId in the group, so one child's combined
+      // history is counted exactly once. The classId filter still bounds this to
+      // one class, so a same-named child elsewhere can never leak in.
       filters: {
         $or: [
-          { studentId },
-          { playerName: primaryName },
+          { studentId: { $in: [...group.studentIds] } },
+          { playerName: { $in: [...group.names] } },
         ],
       },
       identity: {
@@ -1568,6 +1671,9 @@ async function resolveStudentIdentity(classId, rawKey) {
         group: student.group || '',
         code: student.code || null,
         mergedFrom: student.mergedInto ? name : null,
+        // Shown on the page so a teacher can see WHY more plays are counted than
+        // this one roster row holds.
+        mergedNames: [...group.names].filter((n) => n !== primaryName),
       },
     };
   }
@@ -1590,13 +1696,28 @@ async function resolveStudentIdentity(classId, rawKey) {
     // so a light child whose name was merged shows the combined history.
     const primaryName = (await resolveCanonicalName(classId, name)).toString().trim() || name;
 
+    // Same group expansion as the rostered branch. This matters MORE for a light
+    // identity: it has no studentId at all, so the group's names are the only
+    // thing that can reunite a merged child's history — and a merge can chain
+    // ("Ali" -> "Ali Hasan" -> "Ali Hasan Khan"), which the old two-name $in
+    // could not follow.
+    const group = await expandMergeGroup(classId, primaryName);
+    group.names.add(name);
+    group.names.add(primaryName);
+
     return {
-      // A light identity has no studentId, so the name IS the identity. Match
-      // both the requested name and the primary, so a row that predates the
-      // merge is still counted.
-      filters: primaryName === name
-        ? { playerName: name }
-        : { playerName: { $in: [primaryName, name] } },
+      // Match every name in the group, plus any studentId those names resolve
+      // to — a light child can be folded into a rostered identity, in which case
+      // part of their history is tagged with a real studentId.
+      filters:
+        group.studentIds.size > 0
+          ? {
+              $or: [
+                { studentId: { $in: [...group.studentIds] } },
+                { playerName: { $in: [...group.names] } },
+              ],
+            }
+          : { playerName: { $in: [...group.names] } },
       identity: {
         kind: 'light',
         studentId: null,
@@ -1616,6 +1737,12 @@ app.get('/api/classes/:classId/students/:studentKey/stats', async (req, res) => 
     const { classId, studentKey } = req.params;
     const actor = await requireClassAccess(req, res, classId);
     if (!actor) return;
+
+    // Detect + persist similar-name merges BEFORE resolving the identity, exactly
+    // like /api/stats, /api/summary and /api/plays already do. Without this the
+    // detail page could resolve an identity the class-wide panel had already
+    // folded away, so the two views disagreed about the same child's totals.
+    await autoDetectMerges(classId, 'auto');
 
     const resolved = await resolveStudentIdentity(classId, studentKey);
     if (resolved.error) {
