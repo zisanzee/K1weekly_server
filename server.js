@@ -3382,12 +3382,29 @@ app.get('/api/summary', async (req, res) => {
           // plays accumulate.
           avgMistakes: { $avg: '$mistakes' },
           lastPlayedAt: { $max: '$completedAt' },
+          // $max ignores nulls, so this resolves to the studentId of any
+          // rostered session in the group, and to null for a purely name-only
+          // player.
+          //
+          // CAVEAT: this group is keyed on playerName, so if one class holds two
+          // roster rows sharing a display name, their sessions land in one row
+          // and this picks one of the two ids arbitrarily. That ambiguity is
+          // inherent to grouping by name (which is what this view has always
+          // done); the frontend uses the id only to pick which detail page to
+          // open, and a teacher who needs certainty opens the child from the
+          // Students tab, where each row is a distinct studentId.
+          studentId: { $max: '$studentId' },
         },
       },
       {
         $project: {
           _id: 0,
           playerName: '$_id.playerName',
+          // Carried through so the stats panel can link a row to that child's
+          // detail page by their stable id. `$max` rather than `$first`: a row
+          // may mix sessions recorded before and after the student was
+          // rostered, and $max picks the non-null id when one exists.
+          studentId: 1,
           game: '$_id.game',
           timesPlayed: 1,
           bestStars: 1,
@@ -3488,6 +3505,11 @@ app.get('/api/plays', async (req, res) => {
               $project: {
                 _id: 0,
                 playerName: 1,
+                // Lets the stats panel link each session to the child's detail
+                // page by stable id instead of by a name they may have typed
+                // differently. Null on name-only plays, which fall back to a
+                // name key on the client.
+                studentId: 1,
                 game: 1,
                 stars: 1,
                 totalRounds: 1,
@@ -3644,9 +3666,13 @@ app.get('/api/leaderboard/:game', async (req, res) => {
     const classId = await requireClass(req, res);
     if (!classId) return;
     await autoDetectMerges(classId, 'auto');
+    // NOT_DELETED matches every other read path. Without it a removed student's
+    // sessions stayed on this board — visible to children — while the stats
+    // panel and the summary had already hidden them.
     const top = await PlaySession.find({
       classId,
       game: req.params.game,
+      ...NOT_DELETED,
     })
       .sort({
         stars: -1,
@@ -3677,8 +3703,20 @@ const WEEKLY_MISSION_TARGET = 4;
 
 // ?since= (ISO) lets the client pin the boundary to its own local Friday noon;
 // when absent we fall back to the server's Friday-noon computation.
+//
+// `weekStart` is accepted as an alias and is NOT decorative: the student detail
+// client (fetchStudentStats) sends the boundary as `weekStart`, while the
+// leaderboard/player routes send `since`. Only `since` used to be read here, so
+// the student page silently fell back to the SERVER's Friday noon — on Render
+// that is UTC, six hours ahead of a Dhaka teacher, which shifted every play made
+// between midnight and 06:00 Friday into the following week. Accepting both
+// names fixes the student page with no client change and keeps the existing
+// `since` callers working.
+//
+// Unknown or malformed values fall through to null (server's own boundary)
+// rather than throwing, so a hand-edited URL degrades instead of 500ing.
 function parseWeekSince(req) {
-  const raw = (req.query.since || '').toString().trim();
+  const raw = (req.query.since || req.query.weekStart || '').toString().trim();
   if (!raw) return null;
   const d = new Date(raw);
   return Number.isNaN(d.getTime()) ? null : d;
