@@ -26,6 +26,7 @@ const {
   invalidateAutoMergeCache,
 } = require('./identity');
 const { lookupTeacher, getClasses, isKnownClass } = require('./directory');
+const { buildClassWorkbook, buildExportFilename } = require('./classExportXlsx');
 
 const app = express();
 
@@ -62,6 +63,12 @@ const allowedOrigins = rawOrigins
 
 app.use(
   cors({
+    // The class export responds with Content-Disposition, which the browser
+    // treats as a forbidden header unless it is explicitly exposed. Without
+    // this the download still works, but the filename the server chose (which
+    // contains the class name) is invisible to the frontend and it falls back
+    // to a generic one.
+    exposedHeaders: ['Content-Disposition'],
     origin(origin, callback) {
       // Allows curl, server health checks, and other requests without Origin.
       if (!origin) return callback(null, true);
@@ -916,6 +923,94 @@ app.get('/api/classes/:classId/students', async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Could not load students' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Excel export — one workbook per class, served as a file download.
+//
+// GET /api/classes/:classId/export.xlsx
+//   teacherCode  authorisation code (admin may export any class; a teacher only
+//                their own, enforced by requireClassAccess)
+//   weekStart    ISO timestamp of the CALLER's local Friday-noon boundary, so
+//                "this week" and the 8-week table follow the teacher's own
+//                timezone rather than the server's.
+//   tzOffset     Date#getTimezoneOffset() from the caller, used to render every
+//                date in the sheet in the teacher's own local time.
+//   tzName       IANA zone name, printed on the summary sheet only.
+//   labels       JSON object of { gameKey: "emoji Label" }. This server has no
+//                game registry, so the client supplies the display names it
+//                already renders. Length-capped below to bound the URL.
+//
+// Why GET rather than POST: the client fetches it as a blob and hands it to a
+// download link, and a plain GET keeps the request reproducible when debugging.
+//
+// Deliberately NOT rate limited. It is an authenticated, deliberate teacher
+// action (the same class already bursts /api/stats and /api/plays), and a
+// per-IP cap would throttle a whole school behind one NAT.
+//
+// Content-Length is deliberately not set: compression() may gzip this response,
+// and a hand-set length would then disagree with the encoded body.
+// ---------------------------------------------------------------------------
+const MAX_LABELS_LENGTH = 4000;
+
+app.get('/api/classes/:classId/export.xlsx', async (req, res) => {
+  try {
+    const { classId } = req.params;
+    const actor = await requireClassAccess(req, res, classId);
+    if (!actor) return;
+
+    // Fold similar-name identities together before exporting, exactly like
+    // /api/stats and /api/summary already do — otherwise the workbook could show
+    // two rows for one child while the panel shows one.
+    await autoDetectMerges(classId, 'auto');
+
+    const rawLabels = (req.query.labels || '').toString();
+    if (rawLabels.length > MAX_LABELS_LENGTH) {
+      return res.status(400).json({ error: 'Game labels payload is too large' });
+    }
+
+    let gameLabels = null;
+    if (rawLabels) {
+      try {
+        const parsed = JSON.parse(rawLabels);
+        if (parsed && typeof parsed === 'object') gameLabels = parsed;
+      } catch {
+        // Bad labels are not worth failing an export over — the builder falls
+        // back to a readable form of each raw game key.
+        gameLabels = null;
+      }
+    }
+
+    const now = new Date();
+    const { buffer } = await buildClassWorkbook({
+      classId,
+      weekStart: (req.query.weekStart || '').toString().trim() || null,
+      tzOffset: Number(req.query.tzOffset),
+      tzName: (req.query.tzName || '').toString(),
+      gameLabels,
+      now,
+    });
+
+    const classInfo = await ClassInfo.findOne({ classId })
+      .select('className classAlias classId -_id')
+      .lean();
+    const filename = buildExportFilename(classInfo, now);
+
+    res.set({
+      'Content-Type':
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': `attachment; filename="${filename}"`,
+      // Belt and braces with the global /api no-store: an export is a snapshot
+      // and must never be replayed from a browser cache.
+      'Cache-Control': 'no-store, max-age=0',
+    });
+    res.end(buffer);
+  } catch (err) {
+    console.error(err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Could not build the class export' });
+    }
   }
 });
 
