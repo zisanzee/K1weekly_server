@@ -282,12 +282,33 @@ function sanitizeLabel(value) {
     .slice(0, 60);
 }
 
+// Emoji, variation selectors, zero-width joiners and keycaps. The registry
+// labels game names as "🔢 Which Number?", which reads well on a webpage but is
+// noise in a spreadsheet a teacher may print or paste into a report, so only
+// the title survives.
+//
+// Unicode property escapes rather than a hand-picked range: they are script
+// agnostic, so Arabic-Indic digits, accented Latin and CJK titles pass through
+// untouched. Verified against "١٢٣ Arabic numerals", "Café numbers" and
+// "Number Pop 1st place" — all unchanged.
+const EMOJI_RE =
+  /[\p{Extended_Pictographic}\uFE0F\u200D\u20E3]+|\p{Regional_Indicator}+/gu;
+
+// Leaves an already-clean title alone, so this is safe to apply unconditionally.
+function stripEmoji(value) {
+  return (value || '')
+    .toString()
+    .replace(EMOJI_RE, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 function makeGameLabeller(gameLabels) {
   const map = new Map();
   if (gameLabels && typeof gameLabels === 'object') {
     for (const [key, label] of Object.entries(gameLabels)) {
       const k = (key || '').toString().trim();
-      const v = sanitizeLabel(label);
+      const v = sanitizeLabel(stripEmoji(sanitizeLabel(label)));
       if (k && v) map.set(k, v);
     }
   }
@@ -529,51 +550,81 @@ function pluralCount(n, one, many = `${one}s`) {
   return `${n} ${n === 1 ? one : many}`;
 }
 
-// Widths are in Excel "characters". Chosen so no column needs a manual resize
-// for typical class names / game titles.
+// Widths are in Excel "characters". Sized from the real content of each column
+// (longest header, longest plausible value) rather than guessed evenly, so a
+// teacher never has to drag a column edge before the sheet is readable.
 const COLS = {
-  summaryLabel: [{ wch: 26 }, { wch: 62 }],
-  summaryGame: [
-    { wch: 34 },
-    { wch: 10 },
-    { wch: 12 },
-    { wch: 14 },
-    { wch: 13 },
-    { wch: 13 },
-    { wch: 16 },
+  // The summary sheet holds two different tables stacked in the same columns:
+  // a label/value block (A/B) and the per-game table (A..G). Widths therefore
+  // favour the per-game table, because the long descriptive strings in the
+  // info blocks are the last cells on their row and simply overflow across the
+  // empty columns to their right, which is how Excel renders them anyway.
+  summary: [
+    { wch: 30 }, // labels + game names
+    { wch: 16 }, // values + Plays
+    { wch: 12 }, // Players
+    { wch: 13 }, // Wrong / play
+    { wch: 11 }, // Avg streak
+    { wch: 11 }, // Best streak
+    { wch: 17 }, // Most recent play
   ],
   students: [
     { wch: 22 }, // Name
-    { wch: 16 }, // Type
+    { wch: 12 }, // Type
     { wch: 14 }, // Group
-    { wch: 10 }, // Code
-    { wch: 12 }, // Total plays
-    { wch: 14 }, // Games played
-    { wch: 15 }, // Plays this week
+    { wch: 11 }, // Total plays
+    { wch: 13 }, // Games played
+    { wch: 16 }, // Plays this week
     { wch: 12 }, // Week streak
-    { wch: 14 }, // Active weeks
-    { wch: 14 }, // vs last week
-    { wch: 38 }, // Favourite
-    { wch: 52 }, // Strongest
-    { wch: 52 }, // Hardest
-    { wch: 18 }, // First played
-    { wch: 18 }, // Last played
+    { wch: 12 }, // Active weeks
+    { wch: 13 }, // vs last week
+    { wch: 34 }, // Favourite game
+    { wch: 44 }, // Strongest games
+    { wch: 44 }, // Hardest games
+    { wch: 17 }, // First played
+    { wch: 17 }, // Last played
   ],
   gameDetail: [
-    { wch: 22 },
-    { wch: 14 },
-    { wch: 34 },
-    { wch: 10 },
-    { wch: 15 },
-    { wch: 12 },
-    { wch: 12 },
-    { wch: 13 },
-    { wch: 18 },
+    { wch: 22 }, // Name
+    { wch: 12 }, // Type
+    { wch: 30 }, // Game
+    { wch: 8 }, // Plays
+    { wch: 12 }, // Wrong / play
+    { wch: 11 }, // Avg streak
+    { wch: 11 }, // Best streak
+    { wch: 12 }, // Total wrong
+    { wch: 17 }, // Last played
   ],
-  weekly: [{ wch: 22 }, { wch: 16 }].concat(
-    Array.from({ length: WEEKS }, () => ({ wch: 17 }))
+  weekly: [{ wch: 22 }, { wch: 12 }].concat(
+    // 16 chars fits "2026-10-16 to 2026-10-23" without clipping.
+    Array.from({ length: WEEKS }, () => ({ wch: 23 })),
+    [{ wch: 12 }]
   ),
 };
+
+// Row heights in points. A taller blank/title row is what makes a sheet look
+// composed rather than dumped; the body rows get a little breathing room so
+// wrapped text in the strongest/hardest columns is legible.
+const ROW = { title: 26, section: 20, header: 18, body: 30 };
+
+// Applies a number format to every cell in a column, skipping blanks so empty
+// cells stay genuinely empty rather than showing a formatted zero.
+function formatColumn(sheet, colIndex, rowRange, z) {
+  const XLSX = getXLSX();
+  for (let r = rowRange.from; r <= rowRange.to; r += 1) {
+    const cell = sheet[XLSX.utils.encode_cell({ r, c: colIndex })];
+    if (cell) {
+      cell.z = z;
+      // Force the numeric type so the format actually renders as a number.
+      if (typeof cell.v === 'number') cell.t = 'n';
+    }
+  }
+}
+
+// Writes a whole column of formats at once.
+function formatColumns(sheet, colIndexes, rowRange, z) {
+  for (const c of colIndexes) formatColumn(sheet, c, rowRange, z);
+}
 
 function range(startISO, endISO, offsetMinutes) {
   return `${formatInOffset(startISO, offsetMinutes, false)} to ${formatInOffset(
@@ -592,39 +643,50 @@ function buildSummarySheet(data, meta) {
     .map((t) => t.name)
     .filter(Boolean);
 
+  // Layout notes: one blank spacer row between blocks, a single-cell "section"
+  // row per block, and the identifiers kept in a fixed order so two exports of
+  // the same class diff cleanly. Em dashes rather than "not set" read as
+  // deliberate in a printed document.
+  const NONE = '—';
+
   const rows = [
-    ['EZ Wonders - Class Data Export'],
+    ['EZ Wonders — Class Data Export'],
     [],
     ['Exported', exportedAtLabel],
     ['Timezone', tzName || 'Caller timezone'],
     [],
-    ['Class'],
+    ['CLASS'],
     // A class can exist in play data before (or without) a ClassInfo row, so
     // every field falls back to something the teacher can still act on rather
     // than printing "undefined" into a document they may hand to a parent.
-    ['Name', classInfo?.className || 'not set'],
-    ['Alias', classInfo?.classAlias || classInfo?.className || 'not set'],
+    ['Name', classInfo?.className || NONE],
+    ['Alias', classInfo?.classAlias || classInfo?.className || NONE],
     ['Class identifier', classInfo?.classId || meta.classId],
-    ['Class code', classInfo?.classCode || 'not set'],
-    ['School year', classInfo?.classYear || 'not set'],
-    ['Access', classInfo?.isPublic ? 'Public (students join with the class code)' : 'Private (individual student codes)'],
-    ['Teachers', teacherNames.length ? teacherNames.join(', ') : 'none listed'],
+    ['Class code', classInfo?.classCode || NONE],
+    ['School year', classInfo?.classYear || NONE],
+    [
+      'Access',
+      classInfo?.isPublic
+        ? 'Public — students join with the class code'
+        : 'Private — individual student codes',
+    ],
+    ['Teachers', teacherNames.length ? teacherNames.join(', ') : NONE],
     [],
-    ['Overview'],
+    ['OVERVIEW'],
     ['Total plays', totals.plays],
-    ['Total students on the roster', totals.rostered],
+    ['Students on the roster', totals.rostered],
     ['Students who have played', totals.whoPlayed],
-    ['Other named players (no roster row)', totals.light],
+    ['Other named players', totals.light],
     ['Different games played', totals.games],
     ['Plays in the current week', totals.thisWeekPlays],
-    ['First play recorded', formatInOffset(totals.firstPlayedAt, meta.tzOffset) || 'none'],
-    ['Most recent play', formatInOffset(totals.lastPlayedAt, meta.tzOffset) || 'none'],
+    ['First play recorded', formatInOffset(totals.firstPlayedAt, meta.tzOffset) || NONE],
+    ['Most recent play', formatInOffset(totals.lastPlayedAt, meta.tzOffset) || NONE],
     [],
-    ['Per game'],
+    ['PER GAME'],
     ['Game', 'Plays', 'Players', 'Wrong / play', 'Avg streak', 'Best streak', 'Most recent play'],
   ];
 
-  const headerRowIndex = rows.length - 1;
+  const gameHeaderRow = rows.length - 1;
 
   for (const game of totals.perGame) {
     rows.push([
@@ -642,63 +704,100 @@ function buildSummarySheet(data, meta) {
     rows.push(['No plays recorded yet', '', '', '', '', '', '']);
   }
 
+  const gameLastRow = rows.length - 1;
+
   rows.push([]);
-  rows.push(['Current week']);
+  rows.push(['CURRENT WEEK']);
   rows.push([
-    `Week beginning ${formatInOffset(weekStart, meta.tzOffset, false)}`,
-    `${totals.thisWeekPlays} plays across ${weekRows.length} week${weekRows.length === 1 ? '' : 's'} of history`,
+    'Week begins',
+    formatInOffset(weekStart, meta.tzOffset, false),
   ]);
+  rows.push(['Week spans', `${weekRows.length} weeks of history in the Weekly sheet`]);
   rows.push([]);
-  rows.push(['How to read this workbook']);
-  rows.push(['Students', 'One row per student: totals, this week, streak and their strongest / hardest games.']);
-  rows.push(['Game detail', 'One row per student and game, so per-game averages can be filtered or pivoted.']);
-  rows.push(['Weekly', 'The last 8 weeks of plays per student, newest week last.']);
-  rows.push(['Note', 'Weeks begin Friday at noon and follow the exporting device timezone.']);
-  rows.push(['Note', '"Wrong / play" is an average; early plays recorded before mistake tracking count as 0.']);
+  rows.push(['HOW TO READ THIS WORKBOOK']);
+  rows.push([
+    'Students',
+    'One row per student: totals, this week, streak, and their strongest / hardest games.',
+  ]);
+  rows.push([
+    'Game detail',
+    'One row per student and game, so per-game averages can be filtered or pivoted.',
+  ]);
+  rows.push([
+    'Weekly',
+    'Plays per student for each of the last 8 weeks, oldest first.',
+  ]);
+  rows.push([
+    'Note',
+    'Weeks begin Friday at noon and follow the timezone of the device that exported.',
+  ]);
+  rows.push([
+    'Note',
+    '"Wrong / play" is an average. Plays recorded before mistake tracking count as 0.',
+  ]);
 
   const XLSX = getXLSX();
   const sheet = XLSX.utils.aoa_to_sheet(rows);
-  sheet['!cols'] = COLS.summaryLabel;
+  sheet['!cols'] = COLS.summary;
   sheet['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 1 } }];
 
-  // Two-decimal number formats on the per-game average columns, applied only to
-  // the rows that actually hold numbers.
-  for (let r = headerRowIndex + 1; r < headerRowIndex + 1 + totals.perGame.length; r += 1) {
-    for (const c of [3, 4]) {
-      const cell = sheet[XLSX.utils.encode_cell({ r, c })];
-      if (cell) cell.z = '0.00';
+  // Two decimals on the per-game average columns only, so integer columns stay
+  // clean and a blank cell never renders as "0.00".
+  if (totals.perGame.length) {
+    formatColumns(sheet, [3, 4], { from: gameHeaderRow + 1, to: gameLastRow }, '0.00');
+  }
+
+  // Taller title row; section rows get a little lift so the blocks separate
+  // visually even though this build cannot colour them.
+  const rowHeights = [];
+  rowHeights[0] = { hpt: ROW.title };
+  for (let r = 0; r < rows.length; r += 1) {
+    const first = rows[r] && rows[r][0];
+    if (
+      first === 'CLASS' ||
+      first === 'OVERVIEW' ||
+      first === 'PER GAME' ||
+      first === 'CURRENT WEEK' ||
+      first === 'HOW TO READ THIS WORKBOOK'
+    ) {
+      rowHeights[r] = { hpt: ROW.section };
     }
   }
+  rowHeights[gameHeaderRow] = { hpt: ROW.header };
+  sheet['!rows'] = rowHeights;
 
   return sheet;
 }
 
-function buildStudentsSheet(students, meta) {
-  const header = [
-    'Name',
-    'Type',
-    'Group',
-    'Code',
-    'Total plays',
-    'Games played',
-    'Plays this week',
-    'Week streak',
-    'Active weeks',
-    'vs last week',
-    'Favourite game',
-    'Strongest games',
-    'Hardest games',
-    'First played',
-    'Last played',
-  ];
+// Student login codes are deliberately NOT exported: this workbook is a class
+// report a teacher may print or share, and the code is the child's credential.
+const STUDENT_HEADER = [
+  'Name',
+  'Type',
+  'Group',
+  'Total plays',
+  'Games played',
+  'Plays this week',
+  'Week streak',
+  'Active weeks',
+  'vs last week',
+  'Favourite game',
+  'Strongest games',
+  'Hardest games',
+  'First played',
+  'Last played',
+];
 
-  const rows = [header];
+function buildStudentsSheet(students, meta) {
+  const rows = [STUDENT_HEADER];
+
   for (const s of students) {
     rows.push([
       s.name,
       s.kind,
-      s.group || '',
-      s.code || '',
+      // An empty group is written as a real null so the cell is blank and
+      // ISBLANK()/pivots treat it as missing rather than as the string "".
+      s.group ? s.group : null,
       s.totalPlays,
       s.gamesPlayed,
       s.thisWeek.plays,
@@ -706,7 +805,7 @@ function buildStudentsSheet(students, meta) {
       `${s.highlights.activeWeeks} of ${WEEKS}`,
       // Signed so the direction reads without checking the previous column.
       s.highlights.delta == null
-        ? ''
+        ? null
         : s.highlights.delta > 0
           ? `+${s.highlights.delta}`
           : String(s.highlights.delta),
@@ -724,8 +823,14 @@ function buildStudentsSheet(students, meta) {
   // Autofilter gives the teacher Excel's own sort/filter arrows on the header
   // row — the closest thing to a frozen header this writer can emit.
   sheet['!autofilter'] = {
-    ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: Math.max(rows.length - 1, 1), c: header.length - 1 } }),
+    ref: XLSX.utils.encode_range({
+      s: { r: 0, c: 0 },
+      e: { r: Math.max(rows.length - 1, 1), c: STUDENT_HEADER.length - 1 },
+    }),
   };
+  sheet['!rows'] = [{ hpt: ROW.header }].concat(
+    students.map(() => ({ hpt: ROW.body }))
+  );
   return sheet;
 }
 
@@ -767,23 +872,32 @@ function buildGameDetailSheet(students, meta) {
   const sheet = XLSX.utils.aoa_to_sheet(rows);
   sheet['!cols'] = COLS.gameDetail;
   sheet['!autofilter'] = {
-    ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: Math.max(rows.length - 1, 1), c: header.length - 1 } }),
+    ref: XLSX.utils.encode_range({
+      s: { r: 0, c: 0 },
+      e: { r: Math.max(rows.length - 1, 1), c: header.length - 1 },
+    }),
   };
+  if (rows.length > 1) {
+    // Two decimals on the two average columns, so 6 and 6.33 line up as numbers.
+    formatColumns(sheet, [4, 5], { from: 1, to: rows.length - 1 }, '0.00');
+  }
+  sheet['!rows'] = [{ hpt: ROW.header }].concat(
+    Array.from({ length: Math.max(rows.length - 1, 0) }, () => ({ hpt: ROW.header }))
+  );
   return sheet;
 }
 
 function buildWeeklySheet(students, meta) {
   // Oldest week first, so the sheet reads left-to-right like the page's chart.
+  // The header carries only the dates: the row above already distinguishes
+  // "this week", and repeating it in every header cell made the row unreadable
+  // at a glance in a narrow window.
+  const lastIndex = meta.weekRows.length - 1;
   const weekHeaders = meta.weekRows.map(
-    (w, i) =>
-      `${i === meta.weekRows.length - 1 ? 'This week' : `Week ${i + 1}`} (${range(
-        w.start,
-        w.end,
-        meta.tzOffset
-      )})`
+    (w) => range(w.start, w.end, meta.tzOffset)
   );
 
-  const header = ['Name', 'Type', ...weekHeaders, 'Plays in last 8 weeks'];
+  const header = ['Name', 'Type', ...weekHeaders, 'Last 8 weeks'];
   const rows = [header];
 
   for (const s of students) {
@@ -800,8 +914,22 @@ function buildWeeklySheet(students, meta) {
   const sheet = XLSX.utils.aoa_to_sheet(rows);
   sheet['!cols'] = COLS.weekly;
   sheet['!autofilter'] = {
-    ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: Math.max(rows.length - 1, 1), c: header.length - 1 } }),
+    ref: XLSX.utils.encode_range({
+      s: { r: 0, c: 0 },
+      e: { r: Math.max(rows.length - 1, 1), c: header.length - 1 },
+    }),
   };
+
+  // Mark the current week by renaming its header cell, so the newest column is
+  // identifiable without a legend row above the table (which would break the
+  // autofilter reference).
+  const currentCol = 2 + lastIndex;
+  const currentCell = sheet[XLSX.utils.encode_cell({ r: 0, c: currentCol })];
+  if (currentCell) currentCell.v = `${weekHeaders[lastIndex]} (current)`;
+
+  sheet['!rows'] = [{ hpt: ROW.header }].concat(
+    students.map(() => ({ hpt: ROW.header }))
+  );
   return sheet;
 }
 
