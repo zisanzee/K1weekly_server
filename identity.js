@@ -42,6 +42,46 @@ function nameContainsName(longName, shortName) {
   return ` ${longNorm} `.includes(` ${shortNorm} `);
 }
 
+// A key under which two spellings of the SAME name collide.
+//
+// normName() already lowercases and replaces punctuation with a space, but it
+// leaves the spaces behind, so "Asher  K" and "Asher K" differ and
+// "Asher K." and "Asher-K" both become "asher k " / "asher k" — close but not
+// equal. Squashing ALL whitespace gives one canonical key:
+//
+//   ASHER      -> asher
+//   Asher      -> asher
+//   Asher  K   -> asherk
+//   Asher-K    -> asherk
+//   Asher K.   -> asherk
+//
+// WHY THIS IS SAFE TO AUTO-MERGE ON
+// The whole-word rule above needs a longer name containing a shorter one, so it
+// could never fold a case-only or punctuation-only variant — "ASHER" and "Asher"
+// stayed two identities with separate play histories, which is exactly the bug
+// a teacher sees as "the page shows 1 play but he played many times".
+//
+// Two names with the same key differ ONLY in case, punctuation or spacing.
+// In a single K1 class that is overwhelmingly one child, and it is a strictly
+// weaker signal than the substring rule already trusted. Genuinely different
+// children ("Asher" vs "Asha") produce different keys and are never folded.
+function identityKey(name) {
+  return normName(name).replace(/\s+/g, '');
+}
+
+// Groups the class's names by identityKey, returning only the keys that have
+// MORE THAN ONE distinct spelling. Keyed lookup keeps this linear.
+function findSameKeyGroups(names) {
+  const byKey = new Map();
+  for (const name of names) {
+    const key = identityKey(name);
+    if (!key) continue;
+    if (!byKey.has(key)) byKey.set(key, []);
+    byKey.get(key).push(name);
+  }
+  return [...byKey.values()].filter((group) => group.length > 1);
+}
+
 // --- per-class cache (5 min TTL) -------------------------------------------
 // The auto-merge scan runs on hot read paths, so the "is there anything left to
 // detect?" answer is cached per class. Every merge/unmerge write invalidates the
@@ -196,6 +236,41 @@ async function autoDetectMerges(classId, createdBy = 'auto') {
     (a, b) => normName(b).length - normName(a).length || a.localeCompare(b)
   );
 
+  // PASS 1 — spellings that differ only in case, punctuation or spacing.
+  //
+  // This has to run BEFORE the whole-word pass, and it has its own reason to
+  // exist: the whole-word rule requires a longer name containing a shorter one,
+  // so "ASHER" vs "Asher" matched nothing and stayed two identities with
+  // separate histories. Running this first also means the primary chosen here is
+  // excluded from later passes rather than being folded into someone else.
+  for (const group of findSameKeyGroups(ctx.names)) {
+    if (group.some((n) => handled.has(n))) continue;
+
+    // Prefer a name that a roster row actually uses, then the longest (most
+    // complete) spelling, then alphabetical for stability. Using the roster
+    // spelling matters: applyNameMerge can only fold sessions and rows under a
+    // primary that a Student row can be matched to.
+    const primaryName = [...group].sort((a, b) => {
+      const ar = ctx.rosterOnly.has(a) ? 1 : 0;
+      const br = ctx.rosterOnly.has(b) ? 1 : 0;
+      if (ar !== br) return br - ar;
+      const lenDiff = normName(b).length - normName(a).length;
+      if (lenDiff !== 0) return lenDiff;
+      return a.localeCompare(b);
+    })[0];
+
+    // Never auto-fold a live, unmerged roster student into a name-only primary:
+    // the same restriction the whole-word pass applies, for the same reason
+    // (the roster row would be left stuck as merged).
+    const members = group.filter((n) => n !== primaryName && !ctx.rosterOnly.has(n));
+    if (members.length === 0) continue;
+
+    created.push({ primaryName, members });
+    handled.add(primaryName);
+    for (const m of members) handled.add(m);
+  }
+
+  // PASS 2 — a shorter name wholly contained in a longer one.
   for (const name of ordered) {
     if (handled.has(name)) continue;
     const plan = planMergeForSeed(name, ctx, handled);
@@ -312,6 +387,25 @@ async function resolveCanonicalName(classId, rawName) {
 
   const exact = ctx.nameToPrimary.get(name);
   if (exact) return exact;
+
+  // Same spelling up to case/punctuation/spacing. Checked BEFORE the length gate
+  // and the roster guard, because a case variant is not a "short form" at all —
+  // it is the same name. Without this, a child who typed "ASHER" today while
+  // their history says "Asher" would start a brand-new bucket and the split this
+  // whole change exists to close would simply reopen.
+  const key = identityKey(name);
+  if (key) {
+    let sameKey = null;
+    for (const candidate of ctx.names) {
+      if (candidate === name) continue;
+      if (identityKey(candidate) !== key) continue;
+      // Prefer a candidate that is already a merge primary, so a third spelling
+      // joins the established group instead of creating a rival one.
+      if (ctx.nameToPrimary.get(candidate)) return ctx.nameToPrimary.get(candidate);
+      if (!sameKey) sameKey = candidate;
+    }
+    if (sameKey) return ctx.nameToPrimary.get(sameKey) || pickPrimaryName(sameKey, [name]);
+  }
 
   // Only a supplied name long enough to be a real "short form" qualifies, so a
   // brand-new player whose name is a 3-char stub is never absorbed.
