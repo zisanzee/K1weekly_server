@@ -66,7 +66,21 @@ function nameContainsName(longName, shortName) {
 // weaker signal than the substring rule already trusted. Genuinely different
 // children ("Asher" vs "Asha") produce different keys and are never folded.
 function identityKey(name) {
-  return normName(name).replace(/\s+/g, '');
+  return (name || '')
+    .toString()
+    // NFKD splits "é" into "e" + a combining accent, so the accent can be
+    // removed as a separate mark rather than deleting the whole letter.
+    .normalize('NFKD')
+    // Drop combining marks (the accents left by NFKD).
+    .replace(/\p{M}+/gu, '')
+    .toLowerCase()
+    // Keep LETTERS and NUMBERS from ANY script; drop punctuation, spaces and
+    // symbols. Deliberately NOT normName() here: normName's /[^a-z0-9\s]/
+    // is ASCII-only, so "José" collapsed to "jos" (colliding with a different
+    // child named "Jos") and "李雷" collapsed to the EMPTY string, which could
+    // never fold at all — and would have merged every non-Latin name together
+    // had the empty key not been filtered out.
+    .replace(/[^\p{L}\p{N}]+/gu, '');
 }
 
 // Groups the class's names by identityKey, returning only the keys that have
@@ -80,6 +94,44 @@ function findSameKeyGroups(names) {
     byKey.get(key).push(name);
   }
   return [...byKey.values()].filter((group) => group.length > 1);
+}
+
+// Builds the merge plans for every same-key group, honouring names already
+// claimed. Shared by BOTH detectors (the full-class scan and the
+// single-player one) so a spelling variant is treated identically no matter
+// which endpoint happens to notice it first — a per-caller copy of this rule is
+// exactly how one view ends up disagreeing with another.
+function planSameKeyMerges(names, ctx, handled) {
+  const plans = [];
+  for (const group of findSameKeyGroups(names)) {
+    // Skip a group that is already resolved, and a group containing a name a
+    // previous plan claimed — otherwise two passes could fight over one child.
+    if (group.some((n) => handled.has(n))) continue;
+
+    // Prefer a name a roster row actually uses, then the longest (most
+    // complete) spelling, then alphabetical for stability. The roster spelling
+    // matters: applyNameMerge can only fold sessions and rows under a primary
+    // that a Student row can be matched to.
+    const primaryName = [...group].sort((a, b) => {
+      const ar = ctx.rosterOnly.has(a) ? 1 : 0;
+      const br = ctx.rosterOnly.has(b) ? 1 : 0;
+      if (ar !== br) return br - ar;
+      const lenDiff = normName(b).length - normName(a).length;
+      if (lenDiff !== 0) return lenDiff;
+      return a.localeCompare(b);
+    })[0];
+
+    // Never auto-fold a live, unmerged roster student into a name-only primary:
+    // the same restriction the whole-word pass applies, for the same reason
+    // (the roster row would be left stuck as merged).
+    const members = group.filter((n) => n !== primaryName && !ctx.rosterOnly.has(n));
+    if (members.length === 0) continue;
+
+    plans.push({ primaryName, members });
+    handled.add(primaryName);
+    for (const m of members) handled.add(m);
+  }
+  return plans;
 }
 
 // --- per-class cache (5 min TTL) -------------------------------------------
@@ -240,35 +292,10 @@ async function autoDetectMerges(classId, createdBy = 'auto') {
   //
   // This has to run BEFORE the whole-word pass, and it has its own reason to
   // exist: the whole-word rule requires a longer name containing a shorter one,
-  // so "ASHER" vs "Asher" matched nothing and stayed two identities with
-  // separate histories. Running this first also means the primary chosen here is
+  // so a case-only variant matched nothing and stayed two identities with
+  // separate histories. Running it first also means the primary chosen here is
   // excluded from later passes rather than being folded into someone else.
-  for (const group of findSameKeyGroups(ctx.names)) {
-    if (group.some((n) => handled.has(n))) continue;
-
-    // Prefer a name that a roster row actually uses, then the longest (most
-    // complete) spelling, then alphabetical for stability. Using the roster
-    // spelling matters: applyNameMerge can only fold sessions and rows under a
-    // primary that a Student row can be matched to.
-    const primaryName = [...group].sort((a, b) => {
-      const ar = ctx.rosterOnly.has(a) ? 1 : 0;
-      const br = ctx.rosterOnly.has(b) ? 1 : 0;
-      if (ar !== br) return br - ar;
-      const lenDiff = normName(b).length - normName(a).length;
-      if (lenDiff !== 0) return lenDiff;
-      return a.localeCompare(b);
-    })[0];
-
-    // Never auto-fold a live, unmerged roster student into a name-only primary:
-    // the same restriction the whole-word pass applies, for the same reason
-    // (the roster row would be left stuck as merged).
-    const members = group.filter((n) => n !== primaryName && !ctx.rosterOnly.has(n));
-    if (members.length === 0) continue;
-
-    created.push({ primaryName, members });
-    handled.add(primaryName);
-    for (const m of members) handled.add(m);
-  }
+  created.push(...planSameKeyMerges(ctx.names, ctx, handled));
 
   // PASS 2 — a shorter name wholly contained in a longer one.
   for (const name of ordered) {
@@ -300,13 +327,29 @@ async function autoDetectMergesOrdered(classId, names = [], createdBy = 'auto') 
   // longer form; loading the context once is enough because the seeds are
   // independent.
   const ctx = await loadScanContext(classId);
-  for (const name of ordered) {
-    const plan = planMergeForSeed(name, ctx);
-    if (plan) await applyNameMerge(classId, plan, createdBy);
+
+  // Same-key variants first, using the SAME helper the full-class scan uses.
+  // Without this, a light child whose name was typed with different casing
+  // would still see a split history on the single-player endpoints
+  // (/api/summary, /api/player/weekly) even though the class-wide panel had
+  // already folded them — the two views would disagree again, just in a
+  // narrower place. `handled` stops the whole-word pass re-touching them.
+  const handled = new Set();
+  for (const plan of planSameKeyMerges(ctx.names, ctx, handled)) {
+    await applyNameMerge(classId, plan, createdBy);
   }
+
+  for (const name of ordered) {
+    if (handled.has(name)) continue;
+    const plan = planMergeForSeed(name, ctx, handled);
+    if (!plan) continue;
+    await applyNameMerge(classId, plan, createdBy);
+    handled.add(plan.primaryName);
+    for (const m of plan.members) handled.add(m);
+  }
+
   markAutoScanned(classId);
 }
-
 // Persists one name-merge group: retags sessions to the primary, folds in any
 // matching roster student, and records the PlayerMerge. Shared by the manual
 // merge endpoint and the automatic detector so both behave identically.
@@ -428,6 +471,7 @@ async function resolveCanonicalName(classId, rawName) {
 module.exports = {
   normName,
   nameContainsName,
+  identityKey,
   collectClassNames,
   findSimilarNameMerge,
   planMergeForSeed,
