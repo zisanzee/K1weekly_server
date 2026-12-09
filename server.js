@@ -3166,11 +3166,84 @@ app.post('/api/student-login', loginLimiter, async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Trophy weighting (LEADERBOARD ONLY)
+// ---------------------------------------------------------------------------
+// MIRRORS src/games/trophyPoints.js in the frontend repo. The server cannot
+// import from it, so these numbers are duplicated deliberately — change BOTH
+// together, or the "+4" badge on a game card will promise something the board
+// never pays.
+//
+//   featured (shiny)  4 per play
+//   main list         3 per play
+//   previous list     2 per play
+//   weekly mission    +5 once, when the child has played 4 different games
+//
+// TROPHIES ARE A LEADERBOARD CURRENCY ONLY. A play is still ONE play in
+// /api/stats, /api/summary, /api/plays and the student detail page — nothing in
+// this block may leak into those. Teachers read effort, children compete.
+const TROPHY_POINTS = { featured: 4, main: 3, secondary: 2, missionBonus: 5 };
+
+// "Play 4 different games this week". Declared here (not down with the mission
+// routes) because the leaderboard routes above it need it when they run.
+const WEEKLY_MISSION_TARGET = 4;
+
+// The weight for one play, read from the class's OWN GameAccess row.
+//
+// SNAPSHOTTED ONTO THE ROW at write time rather than derived at read time. A
+// teacher toggling "featured", or moving a game to the previous list, must not
+// silently rewrite trophies that were already awarded — a child's score for a
+// finished week has to stay what it was when they earned it.
+//
+// Falls back to the main weight when the client sent no gameKey (an older
+// client) or the game is no longer added to the class.
+async function trophyPointsForPlay(classId, gameKey) {
+  if (!gameKey) return TROPHY_POINTS.main;
+  const row = await GameAccess.findOne({ classId, gameKey, added: true })
+    .select('shiny list -_id')
+    .lean();
+  if (!row) return TROPHY_POINTS.main;
+  if (row.shiny) return TROPHY_POINTS.featured;
+  if (row.list === 'secondary') return TROPHY_POINTS.secondary;
+  return TROPHY_POINTS.main;
+}
+
+// Aggregation stages that add the one-off mission bonus to a per-player group
+// of shape `{ _id, trophies, games }`, turning `trophies` into the final total.
+// Used by the live leaderboard, past-winners history and the mission view, so
+// all three can never disagree about what a completed mission is worth.
+function missionBonusStages() {
+  return [
+    {
+      $addFields: {
+        trophies: {
+          $add: [
+            '$trophies',
+            {
+              $cond: [
+                { $gte: [{ $size: '$games' }, WEEKLY_MISSION_TARGET] },
+                TROPHY_POINTS.missionBonus,
+                0,
+              ],
+            },
+          ],
+        },
+      },
+    },
+  ];
+}
+
+// Sum-expression for a play's trophies. Legacy rows written before weighting
+// existed have no `trophyPoints`; they are counted at the MAIN weight rather
+// than as 1, so old history stays comparable with the new rule.
+const TROPHY_SUM = { $ifNull: ['$trophyPoints', TROPHY_POINTS.main] };
+
 // Log one completed play session.
 app.post('/api/plays', playsLimiter, async (req, res) => {
   try {
     const {
       game,
+      gameKey,
       playerName,
       classId: requestedClassId,
       studentId: requestedStudentId,
@@ -3185,6 +3258,19 @@ app.post('/api/plays', playsLimiter, async (req, res) => {
     if (!GAME_SLUG_RE.test(game)) {
       return res.status(400).json({ error: `Invalid game slug: "${game}"` });
     }
+
+    // The catalogue key drives this play's trophy weight (featured/main/
+    // previous). Optional: an older client, or a slug it could not resolve,
+    // sends nothing and the play is weighted as main rather than rejected.
+    //
+    // NOT validated with GAME_SLUG_RE: catalogue keys are also bare digits
+    // ('1'…'16'), which that pattern rejects because it requires a leading
+    // letter. This value is only ever used as an equality lookup against the
+    // class's own rows, so a plain alphanumeric cap is the right check here.
+    const safeGameKey =
+      gameKey && /^[a-zA-Z0-9]{1,16}$/.test(String(gameKey))
+        ? String(gameKey)
+        : null;
 
     const classId = (await isKnownClass(requestedClassId)) ? requestedClassId : null;
     if (!classId) {
@@ -3251,6 +3337,10 @@ app.post('/api/plays', playsLimiter, async (req, res) => {
     const session = await PlaySession.create({
       classId,
       game,
+      gameKey: safeGameKey,
+      // Leaderboard weight for this play, frozen at write time — see
+      // trophyPointsForPlay above. Deliberately NOT used by any stats query.
+      trophyPoints: await trophyPointsForPlay(classId, safeGameKey),
       playerName: sessionPlayerName,
       studentId: sessionStudentId,
       stars: safeStars,
@@ -3680,9 +3770,18 @@ function weekStartFridayNoon(now = new Date()) {
   return d;
 }
 
-// Public weekly leaderboard — one trophy per completed play this week,
-// grouped by player. Uses the same Friday→Friday window as the frontend
-// timer. No teacher code required: this is a shared, class-level display.
+// Public weekly leaderboard — TROPHIES, not plays, grouped by player. Uses the
+// same Friday→Friday window as the frontend timer. No teacher code required:
+// this is a shared, class-level display.
+//
+// Each play banks its own weight (2/3/4, frozen on the row at write time — see
+// trophyPointsForPlay), plus a one-off +5 once the player has played
+// WEEKLY_MISSION_TARGET different games this week. The `games` set is therefore
+// part of the grouping, not just a display detail.
+//
+// Merged identities need no special handling: a merge physically retags
+// playSession.playerName to the primary, so grouping by playerName already
+// folds a merged group into one child with the combined trophies.
 app.get('/api/leaderboard', async (req, res) => {
   try {
     const classId = await requireClass(req, res);
@@ -3703,17 +3802,29 @@ app.get('/api/leaderboard', async (req, res) => {
       {
         $group: {
           _id: '$playerName',
-          trophies: { $sum: 1 },
+          playTrophies: { $sum: TROPHY_SUM },
+          games: { $addToSet: '$game' },
         },
       },
-      { $sort: { trophies: -1, _id: 1 } },
+      // Rename into the shape missionBonusStages() expects, add the bonus, then
+      // drop the set. Done in stages, not one $add, so the three leaderboard
+      // routes all pass through the SAME mission-bonus rule.
+      { $addFields: { trophies: '$playTrophies' } },
+      ...missionBonusStages(),
       {
         $project: {
           _id: 0,
           playerName: '$_id',
           trophies: 1,
+          // How many DISTINCT games, so the board can show mission progress.
+          distinctGames: { $size: '$games' },
         },
       },
+      // Sort AFTER the projection, so it is ordered on the fields the client
+      // actually receives. The tie-break is playerName, not `_id`: `_id` is the
+      // grouping key and is dropped by the $project above, so sorting on it
+      // would compare null against null and leave ties in undefined order.
+      { $sort: { trophies: -1, playerName: 1 } },
     ]);
 
     res.json(rows);
@@ -3764,7 +3875,19 @@ app.get('/api/leaderboard/history', async (req, res) => {
             ...NOT_DELETED,
           },
         },
-        { $group: { _id: '$playerName', trophies: { $sum: 1 } } },
+        // SAME rule as the live board and the mission view — weighted play
+        // trophies plus the one-off mission bonus. A past week is reconstructed
+        // from the frozen per-row `trophyPoints`, so a champion's total cannot
+        // change retroactively when a teacher edits the class's game setup.
+        {
+          $group: {
+            _id: '$playerName',
+            playTrophies: { $sum: TROPHY_SUM },
+            games: { $addToSet: '$game' },
+          },
+        },
+        { $addFields: { trophies: '$playTrophies' } },
+        ...missionBonusStages(),
         { $sort: { trophies: -1, _id: 1 } },
         { $limit: WINNERS_PER_WEEK },
         { $project: { _id: 0, playerName: '$_id', trophies: 1 } },
@@ -3823,10 +3946,13 @@ app.get('/api/leaderboard/:game', async (req, res) => {
 // All of this is derived from PlaySession inside the current Friday→Friday
 // window — there is no stored "weekly state" to reset, so the boundary rolls
 // over on its own exactly like the weekly champion leaderboard. The mission is
-// "play 4 different games this week"; one session = one trophy (mirrors the
-// weekly champions count), and "days learning" is derived client-side from the
-// returned play timestamps so the day boundary matches the player's timezone.
-const WEEKLY_MISSION_TARGET = 4;
+// "play 4 different games this week"; a play banks its own trophy weight (never
+// one trophy per play — see TROPHY_POINTS above), and "days learning" is
+// derived client-side from the returned play timestamps so the day boundary
+// matches the player's timezone.
+//
+// WEEKLY_MISSION_TARGET is declared once, up with TROPHY_POINTS, because the
+// leaderboard routes above need it too.
 
 // ?since= (ISO) lets the client pin the boundary to its own local Friday noon;
 // when absent we fall back to the server's Friday-noon computation.
@@ -3851,8 +3977,14 @@ function parseWeekSince(req) {
 
 // A single player's activity since the last Friday, for their own home strip.
 // A child's weekly plays are small, so we ship the play list and let the
-// client derive trophies (= plays), distinct games (mission) and distinct
-// learning days from the same rows — every badge then stays in lockstep.
+// client derive the mission slots and distinct learning days from the same
+// rows — every badge then stays in lockstep.
+//
+// Trophies are NOT derived client-side: the weight lives on each row
+// (`trophyPoints`, frozen at write time) and the mission bonus is a rule, so
+// the total is computed here. The home strip used to count `plays.length`,
+// which is the TEACHER's number, not the leaderboard's — the two diverging is
+// exactly what this change exists to prevent.
 app.get('/api/player/weekly', async (req, res) => {
   try {
     const classId = await requireClass(req, res);
@@ -3875,14 +4007,33 @@ app.get('/api/player/weekly', async (req, res) => {
       playerName,
       completedAt: { $gte: since },
     })
-      .select('game completedAt -_id')
+      .select('game trophyPoints completedAt -_id')
       .sort({ completedAt: 1 })
       .lean();
+
+    // Same arithmetic as the SQL-side aggregations, applied to the handful of
+    // rows this one child produced. Rows from before weighting existed have no
+    // trophyPoints and count at the main weight (TROPHY_SUM's rule).
+    const distinctGames = new Set(plays.map((p) => p.game)).size;
+    const playTrophies = plays.reduce(
+      (sum, p) => sum + (p.trophyPoints ?? TROPHY_POINTS.main),
+      0
+    );
+    const missionComplete = distinctGames >= WEEKLY_MISSION_TARGET;
 
     res.json({
       since: since.toISOString(),
       target: WEEKLY_MISSION_TARGET,
       plays,
+      // Leaderboard totals. `trophies` matches what the leaderboard banks;
+      // `playTrophies` is the same figure before the mission bonus, so the UI
+      // can show "+5" as a separate, additive badge rather than hiding it
+      // inside the number.
+      trophies: playTrophies + (missionComplete ? TROPHY_POINTS.missionBonus : 0),
+      playTrophies,
+      missionBonus: missionComplete ? TROPHY_POINTS.missionBonus : 0,
+      missionComplete,
+      distinctGames,
     });
   } catch (err) {
     console.error(err);
@@ -3901,13 +4052,18 @@ app.get('/api/weekly-mission', async (req, res) => {
 
     const since = parseWeekSince(req) || weekStartFridayNoon(new Date());
 
+    // Same weighted trophies + mission bonus as the live board, so a teacher
+    // reading this sees the SAME number the child sees on the leaderboard.
+    // The distinct-games filter runs AFTER the bonus stages: everyone left in
+    // the result has completed the mission, so the bonus is unconditional here
+    // — but going through missionBonusStages() keeps one rule in one place.
     const rows = await PlaySession.aggregate([
       { $match: { classId: teacher.classId, completedAt: { $gte: since }, ...NOT_DELETED } },
       {
         $group: {
           _id: '$playerName',
           games: { $addToSet: '$game' },
-          trophies: { $sum: 1 },
+          playTrophies: { $sum: TROPHY_SUM },
         },
       },
       {
@@ -3915,11 +4071,13 @@ app.get('/api/weekly-mission', async (req, res) => {
           _id: 0,
           playerName: '$_id',
           games: 1,
-          trophies: 1,
+          playTrophies: 1,
           distinctGames: { $size: '$games' },
         },
       },
       { $match: { distinctGames: { $gte: WEEKLY_MISSION_TARGET } } },
+      { $addFields: { trophies: '$playTrophies' } },
+      ...missionBonusStages(),
       { $sort: { distinctGames: -1, trophies: -1, playerName: 1 } },
     ]);
 
